@@ -473,6 +473,27 @@ impl AnthropicToResponsesState {
         Vec::new()
     }
 
+    /// Content-free facts about an interrupted stream: how long it ran, how long the
+    /// upstream had been silent, and what had already been delivered. Without this the
+    /// cause of a mid-stream break (idle gateway timeout, upstream error, reset)
+    /// cannot be told apart afterwards.
+    fn interruption_summary(
+        &self,
+        started: std::time::Instant,
+        last_chunk_at: std::time::Instant,
+    ) -> String {
+        let open_blocks = self.blocks.values().filter(|block| !block.done).count();
+        format!(
+            "model={} elapsed={}s silent_for={}s completed_items={} open_blocks={} stop_reason={}",
+            self.model,
+            started.elapsed().as_secs(),
+            last_chunk_at.elapsed().as_secs(),
+            self.output_items.len(),
+            open_blocks,
+            self.stop_reason.as_deref().unwrap_or("none")
+        )
+    }
+
     /// Whether any partial output was produced (completed items, buffered text, or a
     /// started tool call). Used to distinguish a truncated-with-output stream (report
     /// incomplete) from one that produced nothing (report failed).
@@ -842,12 +863,15 @@ pub(crate) fn create_responses_sse_stream_from_anthropic_with_context<
         let mut sse = SseBuffer::new();
         let mut state = AnthropicToResponsesState::with_tool_context(tool_context);
         let mut stream_failed = false;
+        let stream_started = std::time::Instant::now();
+        let mut last_chunk_at = stream_started;
 
         tokio::pin!(stream);
 
         while let Some(chunk) = stream.next().await {
             match chunk {
                 Ok(bytes) => {
+                    last_chunk_at = std::time::Instant::now();
                     sse.push_bytes(&bytes);
 
                     // A few compatible gateways ignore stream:true and return one
@@ -871,6 +895,11 @@ pub(crate) fn create_responses_sse_stream_from_anthropic_with_context<
                     }
                 }
                 Err(e) => {
+                    log::warn!(
+                        "[Codex] Upstream Anthropic stream failed: {} ({})",
+                        e,
+                        state.interruption_summary(stream_started, last_chunk_at)
+                    );
                     if let Some(event) = state.failed_event(
                         format!("Stream error: {e}"),
                         Some("stream_error".to_string()),
@@ -917,6 +946,10 @@ pub(crate) fn create_responses_sse_stream_from_anthropic_with_context<
                     yield Ok(event);
                 }
             } else if state.has_substantive_output() {
+                log::warn!(
+                    "[Codex] Upstream Anthropic stream ended without message_stop ({})",
+                    state.interruption_summary(stream_started, last_chunk_at)
+                );
                 // Upstream truncated mid-stream (e.g. a proxy closed the connection without
                 // an I/O error) after emitting partial output. Report it as incomplete so
                 // Codex does not accept the truncated output as a normal completion.
@@ -927,6 +960,10 @@ pub(crate) fn create_responses_sse_stream_from_anthropic_with_context<
                 }
             } else {
                 // Stream ended before any terminal signal or output: surface a failure.
+                log::warn!(
+                    "[Codex] Upstream Anthropic stream ended before any output ({})",
+                    state.interruption_summary(stream_started, last_chunk_at)
+                );
                 if let Some(event) = state.failed_event(
                     "Upstream Anthropic stream ended before message_stop".to_string(),
                     Some("stream_truncated".to_string()),
@@ -1213,6 +1250,88 @@ mod tests {
         // "completed" status, but the response status must not be "completed").
         assert!(merged.contains("\"status\":\"incomplete\""));
         assert!(merged.contains("\"reason\":\"max_output_tokens\""));
+    }
+
+    /// The items Codex would record from this stream (`output_item.done` payloads),
+    /// exactly as the converter emitted them.
+    fn recorded_items(merged: &str) -> Vec<Value> {
+        merged
+            .lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .filter_map(|data| serde_json::from_str::<Value>(data).ok())
+            .filter(|event| event["type"] == "response.output_item.done")
+            .map(|event| event["item"].clone())
+            .collect()
+    }
+
+    fn replay_request(model: &str, recorded: Vec<Value>) -> Value {
+        let mut input = vec![json!({ "role": "user", "content": "do the task" })];
+        input.extend(recorded);
+        super::super::transform_codex_anthropic::responses_request_to_anthropic(
+            json!({ "model": model, "input": input }),
+            4096,
+        )
+        .unwrap()
+    }
+
+    const THINKING_THEN_CUT: &str = concat!(
+        "event: message_start\n",
+        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_c1\",\"model\":\"claude\",\"usage\":{\"input_tokens\":4}}}\n\n",
+        "event: content_block_start\n",
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n\n",
+        "event: content_block_delta\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"let me think\"}}\n\n",
+        "event: content_block_delta\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"sig_real\"}}\n\n",
+        "event: content_block_stop\n",
+        "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n"
+    );
+
+    #[tokio::test]
+    async fn retry_after_a_stream_cut_following_thinking_replays_a_valid_request() {
+        // Same shape as the 11-29 failure: the thinking block finished, nothing else
+        // arrived. Codex keeps the reasoning item and retries with it as the last entry.
+        let merged = run(THINKING_THEN_CUT).await;
+        let items = recorded_items(&merged);
+        assert_eq!(items.len(), 1, "{merged}");
+        assert_eq!(items[0]["type"], "reasoning");
+        assert!(items[0]["encrypted_content"].as_str().is_some_and(|s| !s.is_empty()));
+        for model in ["claude-opus-5-5", "claude-sonnet-4-5"] {
+            let request = replay_request(model, items.clone());
+            let messages = request["messages"].as_array().unwrap();
+            assert_eq!(messages.len(), 1, "{model}: {messages:?}");
+            assert_eq!(messages[0]["role"], "user", "{model}");
+        }
+    }
+
+    #[tokio::test]
+    async fn retry_after_a_stream_cut_following_a_complete_paragraph_replays_a_valid_request() {
+        // A full paragraph arrived (as it does before a tool call), then the stream
+        // broke. The replay must not end with that paragraph on models without prefill.
+        let input = format!(
+            "{THINKING_THEN_CUT}{}",
+            concat!(
+                "event: content_block_start\n",
+                "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+                "event: content_block_delta\n",
+                "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"I will now run the tests.\"}}\n\n",
+                "event: content_block_stop\n",
+                "data: {\"type\":\"content_block_stop\",\"index\":1}\n\n"
+            )
+        );
+        let merged = run(&input).await;
+        let items = recorded_items(&merged);
+        let kinds: Vec<&str> = items.iter().filter_map(|i| i["type"].as_str()).collect();
+        assert_eq!(kinds, ["reasoning", "message"], "{merged}");
+        let strict = replay_request("claude-opus-5-5", items.clone());
+        let messages = strict["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 1, "{messages:?}");
+        assert_eq!(messages[0]["role"], "user");
+        // A model that still accepts prefill keeps the paragraph (and its thinking).
+        let legacy = replay_request("claude-sonnet-4-5", items);
+        let messages = legacy["messages"].as_array().unwrap();
+        assert_eq!(messages.last().unwrap()["role"], "assistant");
+        assert_eq!(messages.last().unwrap()["content"][1]["text"], "I will now run the tests.");
     }
 
     #[tokio::test]

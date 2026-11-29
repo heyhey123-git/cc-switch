@@ -442,8 +442,15 @@ pub fn responses_request_to_anthropic(
             "cannot convert Codex request: empty messages".to_string(),
         ));
     }
-    trim_trailing_assistant_text(&mut messages);
-    strip_trailing_assistant_thinking(&mut messages);
+    if crate::proxy::thinking_optimizer::rejects_assistant_prefill(model) {
+        // Such models reject any request that ends with an assistant turn, so a
+        // turn cut off mid-stream (Codex keeps the completed items and replays them
+        // on its automatic retry) is dropped whole and regenerated.
+        drop_trailing_assistant_messages(&mut messages);
+    } else {
+        trim_trailing_assistant_text(&mut messages);
+        strip_trailing_assistant_thinking(&mut messages);
+    }
     drop_empty_messages(&mut messages);
     if messages.is_empty() {
         return Err(ProxyError::InvalidRequest(
@@ -1435,6 +1442,35 @@ fn trim_trailing_assistant_text(messages: &mut [Value]) {
         blocks.pop();
     } else if trimmed.len() != text.len() {
         block["text"] = json!(trimmed);
+    }
+}
+
+/// Removes assistant turns from the end of the history. Models that reject
+/// assistant prefill answer 400 to any request whose last message is an assistant
+/// turn, and Codex's automatic retry after a broken stream replays the items that
+/// had already completed (a signed thinking block, an answer paragraph written
+/// before a tool call). Dropping the whole turn also avoids editing a signed
+/// thinking block, which the API rejects.
+fn drop_trailing_assistant_messages(messages: &mut Vec<Value>) {
+    while messages
+        .last()
+        .is_some_and(|last| last.get("role").and_then(Value::as_str) == Some("assistant"))
+    {
+        let dropped = messages.pop().unwrap_or(Value::Null);
+        let kinds: Vec<&str> = dropped
+            .get("content")
+            .and_then(Value::as_array)
+            .map(|blocks| {
+                blocks
+                    .iter()
+                    .filter_map(|block| block.get("type").and_then(Value::as_str))
+                    .collect()
+            })
+            .unwrap_or_default();
+        log::warn!(
+            "[Codex/Anthropic] Dropped a trailing assistant turn ({}) left by an interrupted response; the model rejects assistant prefill",
+            kinds.join(",")
+        );
     }
 }
 
@@ -3535,10 +3571,66 @@ mod tests {
     }
 
     #[test]
-    fn complete_assistant_turns_keep_their_thinking_and_following_blocks() {
+    fn models_that_reject_prefill_drop_a_trailing_answer_paragraph_with_its_thinking() {
+        // Thinking and a complete paragraph arrived, then the stream broke before the
+        // tool call. The retry would end with an assistant turn, which these models
+        // answer with 400 ("The conversation must end with a user message").
+        for model in [
+            "claude-opus-5-5",
+            "claude-sonnet-5-5",
+            "claude-haiku-5-5",
+            "claude-fable-5-2",
+        ] {
+            let result = responses_request_to_anthropic(
+                json!({
+                    "model": model,
+                    "input": [
+                        { "role": "user", "content": "do it" },
+                        signed_reasoning_item("first", "sig_first"),
+                        { "type": "function_call", "call_id": "c1", "name": "read", "arguments": "{}" },
+                        { "type": "function_call_output", "call_id": "c1", "output": "ok" },
+                        signed_reasoning_item("second", "sig_second"),
+                        { "role": "assistant", "content": [{ "type": "output_text", "text": "I will now run the tests." }] }
+                    ]
+                }),
+                4096,
+            )
+            .unwrap();
+            let messages = result["messages"].as_array().unwrap();
+            assert_eq!(messages.last().unwrap()["role"], "user", "{model}: {messages:?}");
+            assert_eq!(messages.len(), 3, "{model}: {messages:?}");
+            assert_eq!(messages[1]["content"][0]["signature"], "sig_first", "{model}");
+        }
+    }
+
+    #[test]
+    fn models_that_reject_prefill_drop_a_trailing_turn_that_ends_in_thinking_after_text() {
+        // Interleaved thinking: [thinking, text, thinking]. Trimming only the last
+        // block would leave an assistant turn at the end and edit signed content.
         let result = responses_request_to_anthropic(
             json!({
                 "model": "claude-opus-5-5",
+                "input": [
+                    { "role": "user", "content": "question" },
+                    signed_reasoning_item("one", "sig_one"),
+                    { "role": "assistant", "content": [{ "type": "output_text", "text": "partial answer" }] },
+                    signed_reasoning_item("two", "sig_two")
+                ]
+            }),
+            4096,
+        )
+        .unwrap();
+        let messages = result["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 1, "{messages:?}");
+        assert_eq!(messages[0]["role"], "user");
+    }
+
+    #[test]
+    fn models_that_accept_prefill_keep_a_trailing_answer_with_its_thinking() {
+        // Older models still take a prefill, so the paragraph is replayed as before.
+        let result = responses_request_to_anthropic(
+            json!({
+                "model": "claude-sonnet-4-5",
                 "input": [
                     { "role": "user", "content": "question" },
                     signed_reasoning_item("kept", "sig_kept"),
@@ -3549,10 +3641,33 @@ mod tests {
         )
         .unwrap();
         let messages = result["messages"].as_array().unwrap();
+        assert_no_assistant_message_ends_with_thinking(messages);
         let last = messages.last().unwrap();
         assert_eq!(last["role"], "assistant");
-        assert_eq!(last["content"][0]["type"], "thinking");
+        assert_eq!(last["content"].as_array().unwrap().len(), 2);
+        assert_eq!(last["content"][0]["signature"], "sig_kept");
         assert_eq!(last["content"][1]["text"], "answer");
+    }
+
+    #[test]
+    fn a_completed_assistant_turn_followed_by_the_next_user_message_is_never_dropped() {
+        let result = responses_request_to_anthropic(
+            json!({
+                "model": "claude-opus-5-5",
+                "input": [
+                    { "role": "user", "content": "question" },
+                    signed_reasoning_item("kept", "sig_kept"),
+                    { "role": "assistant", "content": [{ "type": "output_text", "text": "answer" }] },
+                    { "role": "user", "content": "next question" }
+                ]
+            }),
+            4096,
+        )
+        .unwrap();
+        let messages = result["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 3, "{messages:?}");
+        assert_eq!(messages[1]["content"][0]["signature"], "sig_kept");
+        assert_eq!(messages[1]["content"][1]["text"], "answer");
     }
 
     #[test]

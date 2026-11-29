@@ -54,7 +54,7 @@ jobs:
         run: |
           mkdir release-assets
           version="$(sed -n 's/^version = "\(.*\)"/\1/p' src-tauri/Cargo.toml | head -n 1)"
-          cp src-tauri/target/release/bundle/deb/*.deb "release-assets/CC-Switch-${version}-Claude-Fix.9-Linux-x64.deb"
+          cp src-tauri/target/release/bundle/deb/*.deb "release-assets/CC-Switch-${version}-Claude-Fix.10-Linux-x64.deb"
           cp src-tauri/target/release/cc-switch release-assets/cc-switch-linux-x64
           cp packaging/linux/cc-switch-proxy@.service release-assets/
           cp scripts/configure-linux-proxy.py release-assets/

@@ -127,6 +127,27 @@ pub(crate) fn accepts_unsigned_tool_history(model: &str) -> bool {
         .any(|needle| normalized.contains(needle))
 }
 
+/// Models that answer 400 ("This model does not support assistant message prefill.
+/// The conversation must end with a user message.") to a request whose last message
+/// is an assistant turn. Documented for Opus 4.6 and later, Sonnet 4.6 and later,
+/// Haiku 5.5 and the Fable / Mythos 5.x family. Older models still accept a prefill.
+pub(crate) fn rejects_assistant_prefill(model: &str) -> bool {
+    let normalized = normalize_model_name(model);
+    [
+        "fable-5",
+        "mythos-5",
+        "opus-5",
+        "opus-4-8",
+        "opus-4-7",
+        "opus-4-6",
+        "sonnet-5",
+        "sonnet-4-6",
+        "haiku-5-5",
+    ]
+    .iter()
+    .any(|needle| normalized.contains(needle))
+}
+
 /// Keep the native xhigh tier only on models that advertise it. Older models
 /// retain their existing max-tier fallback instead of receiving an invalid value.
 pub(crate) fn supports_xhigh_effort(model: &str) -> bool {
@@ -168,6 +189,32 @@ fn append_beta(body: &mut Value, beta: &str) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn prefill_rejection_follows_the_documented_model_families() {
+        for model in [
+            "claude-opus-5-5",
+            "claude-opus-4-6",
+            "claude-opus-4-8",
+            "claude-sonnet-5-5",
+            "claude-sonnet-4-6",
+            "claude-haiku-5-5",
+            "claude-fable-5-2",
+            "claude-mythos-5-2",
+            "CLAUDE.OPUS_5.5",
+        ] {
+            assert!(rejects_assistant_prefill(model), "{model}");
+        }
+        for model in [
+            "claude-opus-4-5",
+            "claude-sonnet-4-5",
+            "claude-haiku-4-5",
+            "claude-3-7-sonnet",
+            "gpt-6.1-sol",
+        ] {
+            assert!(!rejects_assistant_prefill(model), "{model}");
+        }
+    }
+
     use super::*;
     use serde_json::json;
 

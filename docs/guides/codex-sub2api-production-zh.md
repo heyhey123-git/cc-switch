@@ -22,7 +22,7 @@ Codex 0.171.0-alpha.13 / Windows，以及 Codex 0.160.0 / Ubuntu 24.04 x86_64 �
 | 缓存排查证据 | 输出工具、system、设置和历史前缀是否变化的指纹日志；不记录正文、图片、思考文本或密钥 |
 | Linux SSH 工作端 | 候选 `--headless` 路径在服务器本机提供代理，独立于 Windows；目前只评估，不正式部署 |
 | 压缩与压缩后继续调用工具 | 本地流程通过；未据此宣称百万 token 实网压缩性能已验证 |
-| 流中途断开后的自动重试 | Fix.9 起，重试请求不再以孤立的思考块结尾（见第 8 节），一次断流不会变成不可重试的 400 |
+| 流中途断开后的自动重试 | Fix.10 起，重试请求不再以 assistant 消息结尾（孤立的思考块、断流前已写完的一段文字），一次断流不会变成不可重试的 400（见第 8 节） |
 | 窗口访问 localhost:3000 | 生产构建内嵌前端资源；fix4 前端与已实际打开窗口验证的 fix3 一致，不依赖开发服务器 |
 | 压缩的 SSE 响应 | 在事件转换前增量解压 gzip、deflate（zlib）、br、zstd 及堆叠编码；不等待整条流结束 |
 | 私有 CA 站点 | 可在本机按 HTTPS origin 固定证书 SHA256；仍检查域名、有效期及 TLS 握手签名，拒绝重定向 |
@@ -40,7 +40,7 @@ Windows 客户端验收使用独立 Codex 配置目录和本地模拟上游，�
 
 ### Windows 直接安装
 
-下载 [Windows x64 安装包（MSI）](https://github.com/heyhey123-git/cc-switch/releases/download/v4.0.42-claude-fix.9/CC-Switch-4.0.42-Claude-Fix.9-Windows-x64.msi)，
+下载 [Windows x64 安装包（MSI）](https://github.com/heyhey123-git/cc-switch/releases/download/v4.0.42-claude-fix.10/CC-Switch-4.0.42-Claude-Fix.10-Windows-x64.msi)，
 双击后按安装向导完成即可，不需要自己编译。适用于 Windows 10/11 x64；
 缺少 WebView2 时安装器会联网下载运行时。更新已有安装前先退出 CC Switch。
 
@@ -81,7 +81,7 @@ Fix.8 对应的构建（提交 `6e8d64cb`）通过了代理原生回归、无 DI
 先在私有网络与挂载命名空间里用真实数据的副本演练（数据库 v27 升到 v28，供应商、认证和客户端配置不变），
 再正式切换，没有调用付费模型，也没有重启原有 Codex 进程。
 Fix.4 阶段做过的 133 项本地模拟验收和 25 个工具的独立 Codex app-server 实测，没有针对 Fix.8 重跑。
-Fix.9 只改了请求转换（第 8 节），服务器上部署的仍是 Fix.8；Fix.9 的 Linux 构建尚未在服务器验证。
+Fix.9、Fix.10 只改了请求转换和日志（第 8 节），服务器上部署的仍是 Fix.8；它们的 Linux 构建尚未在服务器验证。
 工作流输出 `CC-Switch-<版本>-Claude-Fix.<序号>-Linux-x64.deb`、`cc-switch-proxy@.service`、
 `configure-linux-proxy.py`、`SHA256SUMS` 和原始可执行文件 `cc-switch-linux-x64`。
 以下命令用于新装。更新已有服务时，先等待没有模型请求，备份二进制、数据库和配置再替换；
@@ -592,14 +592,15 @@ CC Switch 注入的缓存断点使用 Anthropic 默认的 5 分钟，没有 1h �
 | 窗口提示 localhost 拒绝连接 | 确认使用包含前端的生产构建；无需为正式使用启动 3000 开发服务器 |
 | 本机 15721 拒绝连接 | 检查 CC Switch 正在运行、路由与 Codex 接管开关已打开 |
 | thinking/signature 400 | 保持同模型签名历史完整；已损坏的旧历史新建会话 |
-| `messages.N: The final block in an assistant message cannot be thinking` | 上游流在思考块之后中断，Codex 把这个思考项留在历史末尾并自动重试，上游对这种请求返回不可重试的 400。Fix.9 起转换时会去掉最后一条 assistant 消息末尾的思考块；旧版本遇到时在会话里再发一条消息即可越过。位于后续用户消息之前的思考块不改动。流为什么在思考后中断没有查明 |
+| `messages.N: The final block in an assistant message cannot be thinking`，或 `This model does not support assistant message prefill` | 流在一个完整的思考块或文字段之后中断。Codex 保留已完成的条目并自动重试，重试请求因此以 assistant 消息结尾，官方文档写明 Opus 5.5、Sonnet 5.5、Haiku 5.5、Fable 5.2 都以 400 拒绝（不可重试）。Fix.10 起，对这些模型转换时整条丢弃末尾的 assistant 消息再重新生成；仍接受预填的旧模型只去掉末尾思考块。后面还有用户消息的 assistant 消息不改动。旧版本遇到时在会话里再发一条消息即可越过。流为什么在思考或文字之后中断没有查明；Fix.10 起日志会记录 `Upstream Anthropic stream failed / ended ...`（模型、持续秒数、静默秒数、已完成条目数，不含正文），下次可据此判断 |
 | input_schema 顶层 oneOf / allOf / anyOf 400 | 安装本修复版；保留原始 schema，不手工删除约束或工具 |
 | 502：connection closed / TLS EOF / 连接被重置 | 查看供应商和实际出站错误；CCS 出站代理留空，在 Clash 核对 TUN、DNS、规则及节点状态。本机 /responses 是客户端入口 |
 | 只缓存很小的固定前缀 | 查看实际 Messages 断点、TTL、会话路由和回传统计 |
 | 看图后大段缓存重写 | 使用修复版 4，覆盖用户上传图与工具图通知；检查 `[CACHE_PREFIX]`，升级旧会话时注意一次性重建 |
 | 跨轮续接突然完全不命中 | 对齐工具、system、设置及 shared_blocks 变化；相同工具仅顺序改变和长尾追加已有本地回归，不能仅凭输出达到上限断言原因 |
 | upstream_status: HTTP 502 且没有错误详情 | 记录时间与请求 ID，对照站内 /v1/messages 错误日志；不要与本地 Connect / SendRequest 错误混为一类。图片缓存修复不代表此类 502 已解决 |
-| 流中断、输出突然结束 | 核对内部 status/incomplete_details；不能只看 response.completed 事件名 |
+| 流中断、输出突然结束 | 核对内部 status/incomplete_details；不能只看 response.completed 事件名。对 Codex 0.171 用本地模拟服务实测：`response.completed` 带 `status: incomplete` 被当作正常结束，不报错也不重试，上游干净截断时答案会停在半截；`response.incomplete` 直接报 “Incomplete response” 且不重试；`response.failed` 和连接被中途切断才会自动重试 |
+| `stream disconnected before completion: Transport error: network error: error decoding response body` | 这是 Codex 读本机 CCS 的流时连接被中途切断：CCS 在中转 GPT 原生接口时，上游响应体读到一半出错（`unexpected EOF during chunk size line`、`end of file before message length reached`、`os error 10054`），会把连接直接断开；CCS 进程在流进行中被重启或退出也一样。Codex 会自动重试（退避约 0.2 秒起、每次翻倍），连续失败超过 `stream_max_retries` 才报错。带 `Stream error:` 前缀的同类提示由 CCS 的 Claude 路径生成，含义是上游站点那一侧的连接断了。上游为什么断开（站点、网关超时或本机网络路径）无法从日志判断 |
 | gzip SSE 出现乱码或没有终止事件 | 使用修复版 2；压缩字节须先解码再交给事件改写器，单纯删掉 Content-Encoding 会损坏响应 |
 | 私有 CA / unknown issuer / certificate verify failed | 按第 3 节配置可信 CA 或本机证书指纹；证书更新后核对新指纹 |
 | strict JSON Schema | 当前转换会丢弃对应请求字段，不按严格结构化输出能力使用 |

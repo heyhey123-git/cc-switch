@@ -22,6 +22,7 @@ Codex 0.171.0-alpha.13 / Windows，以及 Codex 0.160.0 / Ubuntu 24.04 x86_64 �
 | 缓存排查证据 | 输出工具、system、设置和历史前缀是否变化的指纹日志；不记录正文、图片、思考文本或密钥 |
 | Linux SSH 工作端 | 候选 `--headless` 路径在服务器本机提供代理，独立于 Windows；目前只评估，不正式部署 |
 | 压缩与压缩后继续调用工具 | 本地流程通过；未据此宣称百万 token 实网压缩性能已验证 |
+| 流中途断开后的自动重试 | Fix.9 起，重试请求不再以孤立的思考块结尾（见第 8 节），一次断流不会变成不可重试的 400 |
 | 窗口访问 localhost:3000 | 生产构建内嵌前端资源；fix4 前端与已实际打开窗口验证的 fix3 一致，不依赖开发服务器 |
 | 压缩的 SSE 响应 | 在事件转换前增量解压 gzip、deflate（zlib）、br、zstd 及堆叠编码；不等待整条流结束 |
 | 私有 CA 站点 | 可在本机按 HTTPS origin 固定证书 SHA256；仍检查域名、有效期及 TLS 握手签名，拒绝重定向 |
@@ -39,7 +40,7 @@ Windows 客户端验收使用独立 Codex 配置目录和本地模拟上游，�
 
 ### Windows 直接安装
 
-下载 [Windows x64 安装包（MSI）](https://github.com/heyhey123-git/cc-switch/releases/download/v4.0.42-claude-fix.8/CC-Switch-4.0.42-Claude-Fix.8-Windows-x64.msi)，
+下载 [Windows x64 安装包（MSI）](https://github.com/heyhey123-git/cc-switch/releases/download/v4.0.42-claude-fix.9/CC-Switch-4.0.42-Claude-Fix.9-Windows-x64.msi)，
 双击后按安装向导完成即可，不需要自己编译。适用于 Windows 10/11 x64；
 缺少 WebView2 时安装器会联网下载运行时。更新已有安装前先退出 CC Switch。
 
@@ -80,6 +81,7 @@ Fix.8 对应的构建（提交 `6e8d64cb`）通过了代理原生回归、无 DI
 先在私有网络与挂载命名空间里用真实数据的副本演练（数据库 v27 升到 v28，供应商、认证和客户端配置不变），
 再正式切换，没有调用付费模型，也没有重启原有 Codex 进程。
 Fix.4 阶段做过的 133 项本地模拟验收和 25 个工具的独立 Codex app-server 实测，没有针对 Fix.8 重跑。
+Fix.9 只改了请求转换（第 8 节），服务器上部署的仍是 Fix.8；Fix.9 的 Linux 构建尚未在服务器验证。
 工作流输出 `CC-Switch-<版本>-Claude-Fix.<序号>-Linux-x64.deb`、`cc-switch-proxy@.service`、
 `configure-linux-proxy.py`、`SHA256SUMS` 和原始可执行文件 `cc-switch-linux-x64`。
 以下命令用于新装。更新已有服务时，先等待没有模型请求，备份二进制、数据库和配置再替换；
@@ -590,6 +592,7 @@ CC Switch 注入的缓存断点使用 Anthropic 默认的 5 分钟，没有 1h �
 | 窗口提示 localhost 拒绝连接 | 确认使用包含前端的生产构建；无需为正式使用启动 3000 开发服务器 |
 | 本机 15721 拒绝连接 | 检查 CC Switch 正在运行、路由与 Codex 接管开关已打开 |
 | thinking/signature 400 | 保持同模型签名历史完整；已损坏的旧历史新建会话 |
+| `messages.N: The final block in an assistant message cannot be thinking` | 上游流在思考块之后中断，Codex 把这个思考项留在历史末尾并自动重试，上游对这种请求返回不可重试的 400。Fix.9 起转换时会去掉最后一条 assistant 消息末尾的思考块；旧版本遇到时在会话里再发一条消息即可越过。位于后续用户消息之前的思考块不改动。流为什么在思考后中断没有查明 |
 | input_schema 顶层 oneOf / allOf / anyOf 400 | 安装本修复版；保留原始 schema，不手工删除约束或工具 |
 | 502：connection closed / TLS EOF / 连接被重置 | 查看供应商和实际出站错误；CCS 出站代理留空，在 Clash 核对 TUN、DNS、规则及节点状态。本机 /responses 是客户端入口 |
 | 只缓存很小的固定前缀 | 查看实际 Messages 断点、TTL、会话路由和回传统计 |

@@ -443,6 +443,7 @@ pub fn responses_request_to_anthropic(
         ));
     }
     trim_trailing_assistant_text(&mut messages);
+    strip_trailing_assistant_thinking(&mut messages);
     drop_empty_messages(&mut messages);
     if messages.is_empty() {
         return Err(ProxyError::InvalidRequest(
@@ -1434,6 +1435,53 @@ fn trim_trailing_assistant_text(messages: &mut [Value]) {
         blocks.pop();
     } else if trimmed.len() != text.len() {
         block["text"] = json!(trimmed);
+    }
+}
+
+/// Anthropic rejects a request whose final assistant message ends in a thinking
+/// block ("The final block in an assistant message cannot be `thinking`").
+///
+/// Codex records a reasoning item as soon as its `output_item.done` arrives. When
+/// the upstream stream then breaks before any text or tool call (a truncated
+/// stream, a 502 mid-turn, a dropped connection), that reasoning item stays in the
+/// history. Codex's automatic retry replays it as the last item, and the resulting
+/// 400 is not retryable, so one transient stream failure ends the whole turn.
+///
+/// Only the final assistant message is trimmed. A thinking block that is followed by
+/// a later user message is accepted upstream and is left untouched so the prompt
+/// prefix stays byte-stable for caching.
+fn strip_trailing_assistant_thinking(messages: &mut Vec<Value>) {
+    loop {
+        let Some(last) = messages.last_mut() else {
+            return;
+        };
+        if last.get("role").and_then(Value::as_str) != Some("assistant") {
+            return;
+        }
+        let Some(blocks) = last.get_mut("content").and_then(Value::as_array_mut) else {
+            return;
+        };
+        let before = blocks.len();
+        while blocks.last().is_some_and(|block| {
+            matches!(
+                block.get("type").and_then(Value::as_str),
+                Some("thinking" | "redacted_thinking")
+            )
+        }) {
+            blocks.pop();
+        }
+        if blocks.len() == before {
+            return;
+        }
+        log::warn!(
+            "[Codex/Anthropic] Dropped {} trailing thinking block(s) left by an interrupted turn",
+            before - blocks.len()
+        );
+        if !blocks.is_empty() {
+            return;
+        }
+        // The whole message was thinking; remove it and re-check the new last message.
+        messages.pop();
     }
 }
 
@@ -3332,6 +3380,179 @@ mod tests {
         let paired = &messages[messages.len() - 2]["content"];
         assert_eq!(paired.as_array().unwrap().len(), 1);
         assert_eq!(paired[0]["type"], "tool_use");
+    }
+
+    fn signed_reasoning_item(text: &str, signature: &str) -> Value {
+        json!({
+            "type": "reasoning",
+            "encrypted_content": encode_anthropic_thinking_block(&json!({
+                "type": "thinking",
+                "thinking": text,
+                "signature": signature
+            }))
+            .unwrap()
+        })
+    }
+
+    fn assert_no_assistant_message_ends_with_thinking(messages: &[Value]) {
+        if let Some(last) = messages.last() {
+            if last["role"] == "assistant" {
+                let kind = last["content"]
+                    .as_array()
+                    .and_then(|blocks| blocks.last())
+                    .and_then(|block| block["type"].as_str())
+                    .unwrap_or("");
+                assert!(
+                    kind != "thinking" && kind != "redacted_thinking",
+                    "final assistant block must not be thinking: {messages:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn interrupted_turn_reasoning_left_at_the_end_is_dropped_for_the_retry() {
+        // The stream broke after the reasoning item was recorded; Codex retries with
+        // that item as the last history entry. Anthropic answers 400 to such a request.
+        let result = responses_request_to_anthropic(
+            json!({
+                "model": "claude-opus-5-5",
+                "reasoning": { "effort": "high" },
+                "input": [
+                    { "role": "user", "content": "do it" },
+                    signed_reasoning_item("first", "sig_first"),
+                    { "type": "function_call", "call_id": "c1", "name": "read", "arguments": "{}" },
+                    { "type": "function_call_output", "call_id": "c1", "output": "ok" },
+                    signed_reasoning_item("orphan", "sig_orphan")
+                ]
+            }),
+            4096,
+        )
+        .unwrap();
+        let messages = result["messages"].as_array().unwrap();
+        assert_no_assistant_message_ends_with_thinking(messages);
+        assert_eq!(messages.len(), 3, "{messages:?}");
+        assert_eq!(messages[2]["role"], "user");
+        assert_eq!(messages[2]["content"][0]["type"], "tool_result");
+        // The earlier, complete tool turn keeps its signed thinking.
+        assert_eq!(messages[1]["content"][0]["signature"], "sig_first");
+        assert_eq!(result["thinking"]["type"], "adaptive");
+    }
+
+    #[test]
+    fn trailing_reasoning_is_dropped_before_the_thinking_gate_is_evaluated() {
+        // A model that needs thinking must still see the signed block of the paired
+        // tool turn once the orphan is gone, so thinking stays enabled.
+        let result = responses_request_to_anthropic(
+            json!({
+                "model": "claude-sonnet-4-5",
+                "max_output_tokens": 8192,
+                "reasoning": { "effort": "high" },
+                "input": [
+                    { "role": "user", "content": "do it" },
+                    signed_reasoning_item("first", "sig_first"),
+                    { "type": "function_call", "call_id": "c1", "name": "read", "arguments": "{}" },
+                    { "type": "function_call_output", "call_id": "c1", "output": "ok" },
+                    signed_reasoning_item("orphan", "sig_orphan")
+                ]
+            }),
+            8192,
+        )
+        .unwrap();
+        let messages = result["messages"].as_array().unwrap();
+        assert_no_assistant_message_ends_with_thinking(messages);
+        assert_eq!(result["thinking"]["type"], "enabled");
+        assert_eq!(messages[messages.len() - 2]["content"][0]["signature"], "sig_first");
+    }
+
+    #[test]
+    fn several_trailing_reasoning_items_and_redacted_thinking_are_all_dropped() {
+        let redacted = encode_anthropic_thinking_block(&json!({
+            "type": "redacted_thinking",
+            "data": "opaque"
+        }))
+        .unwrap();
+        let result = responses_request_to_anthropic(
+            json!({
+                "model": "claude-opus-5-5",
+                "input": [
+                    { "role": "user", "content": "question" },
+                    signed_reasoning_item("one", "sig_one"),
+                    { "type": "reasoning", "encrypted_content": redacted },
+                    signed_reasoning_item("two", "sig_two")
+                ]
+            }),
+            4096,
+        )
+        .unwrap();
+        let messages = result["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 1, "{messages:?}");
+        assert_eq!(messages[0]["role"], "user");
+    }
+
+    #[test]
+    fn reasoning_followed_only_by_dropped_items_is_not_left_as_the_final_block() {
+        // Empty assistant text and an incomplete tool call are both filtered out of
+        // the replay, which used to leave the reasoning as the last block.
+        let result = responses_request_to_anthropic(
+            json!({
+                "model": "claude-opus-5-5",
+                "input": [
+                    { "role": "user", "content": "question" },
+                    signed_reasoning_item("one", "sig_one"),
+                    { "role": "assistant", "content": [{ "type": "output_text", "text": "  " }] },
+                    { "type": "function_call", "call_id": "c9", "name": "read",
+                      "arguments": "{", "status": "incomplete" }
+                ]
+            }),
+            4096,
+        )
+        .unwrap();
+        let messages = result["messages"].as_array().unwrap();
+        assert_no_assistant_message_ends_with_thinking(messages);
+        assert_eq!(messages.len(), 1, "{messages:?}");
+    }
+
+    #[test]
+    fn reasoning_before_a_later_user_message_is_left_unchanged() {
+        // Accepted upstream and part of the cached prefix: it must not be rewritten.
+        let result = responses_request_to_anthropic(
+            json!({
+                "model": "claude-opus-5-5",
+                "input": [
+                    { "role": "user", "content": "first" },
+                    signed_reasoning_item("kept", "sig_kept"),
+                    { "role": "user", "content": "second" }
+                ]
+            }),
+            4096,
+        )
+        .unwrap();
+        let messages = result["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 3, "{messages:?}");
+        assert_eq!(messages[1]["role"], "assistant");
+        assert_eq!(messages[1]["content"][0]["signature"], "sig_kept");
+    }
+
+    #[test]
+    fn complete_assistant_turns_keep_their_thinking_and_following_blocks() {
+        let result = responses_request_to_anthropic(
+            json!({
+                "model": "claude-opus-5-5",
+                "input": [
+                    { "role": "user", "content": "question" },
+                    signed_reasoning_item("kept", "sig_kept"),
+                    { "role": "assistant", "content": [{ "type": "output_text", "text": "answer" }] }
+                ]
+            }),
+            4096,
+        )
+        .unwrap();
+        let messages = result["messages"].as_array().unwrap();
+        let last = messages.last().unwrap();
+        assert_eq!(last["role"], "assistant");
+        assert_eq!(last["content"][0]["type"], "thinking");
+        assert_eq!(last["content"][1]["text"], "answer");
     }
 
     #[test]
